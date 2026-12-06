@@ -1,0 +1,681 @@
+Project in CPE with enemy attacks and scoreboard.
+
+
+.equ FB,      0x20000000
+.equ PRESENT, 0x21001008
+.equ CLEAR,   0x2100100c
+.equ W,       128
+.equ H,       120
+
+.equ DEV,     0x40000000
+.equ KEY,     0x28
+
+.equ ENEMY_COLOR, 2   # enemy color (change this number if it is not red)
+.equ BOX_COLOR,   7   # box color (change this number if it is not purple)
+.equ FILL_COLOR,  3   # color inside the box (3 = green)
+.equ SCORE_COLOR, 1   # color of the score digits (1 = white)
+.equ BOMB_COLOR,  2   # color of the enemy projectiles
+.equ DROP_INTERVAL, 60   # frames between drop rolls (120 frames = 2 seconds at 60 frames per second)
+.equ BOMB_DELAY,  3   # bombs fall 1 pixel every this many frames (bigger = slower)
+
+.text
+
+#click on screen and use arrows to move player sprite
+
+
+main:
+    li s0, DEV          # device base address starting adress for simulators input/outputs
+    li s1, 56           # player rectangle x (centered on a 128-wide screen)
+    li s2, 105          # player rectangle y / dome baseline
+    li s3, 0            # checks weather the projectile is active, 1 is yes and 0 is no
+    li s4, 0            # x position of projectile
+    li s5, 0            # y position of projectile 
+    li s6, 31           # enemy alive flags, one bit per enemy (bit 0 = leftmost ... bit 4 = rightmost), 31 means all five alive, 0 means all dead
+    li s7, 24           # enemy formation starts at x = 24 (x of the leftmost enemy)
+    li s8, 1            # enemy starts moving right (1 means right, -1 means left)
+    li s9, 0            # respawn countdown
+    li gp, 0            # score (gp is free to use here), +1 per enemy, +5 bonus for all five, shown top right
+    li a5, 0            # frames since the last drop roll
+    li a6, 0            # frames since the bombs last moved
+    li a7, 0            # enemy speed counter (enemies move 7 out of every 10 frames = 30% slower)
+    li tp, 12345        # random number seed (tp is free to use here)
+    # s10 and s11 are used as loop counter / current enemy x in the enemy loops
+
+    j draw_frame        # draw the player once before input
+
+game_loop:
+    # t0 = currently held key, or 0 if no key is held
+    lw t0, KEY(s0)   # assigns t0 to right or left arrow
+
+    # left arrow = left
+    li t1, 37    # ascii for left arrow
+    beq t0, t1, move_left    # if branch is equal to left arrow goes to move left
+
+    # right arrow = right
+    li t1, 39  # ascii for right arrow
+    beq t0, t1, move_right   # if branch is equal to right arrow goes to move right
+
+    li t1, 32 # ascii for space bar 
+    beq t0, t1, fire # if  space bar is held down, it will jump to fire
+    j draw_frame
+
+move_left:
+    beqz s1, draw_frame
+    addi s1, s1, -1   #s1 is the x pos of the player
+    j draw_frame
+
+move_right:
+    li t1, 111          # 128 - 17 (player is 17 wide)
+    bge s1, t1, draw_frame
+    addi s1, s1, 1
+    j draw_frame
+fire:
+    bnez s3, draw_frame    # checks to make sure only one shot can exist
+
+    li s3, 1               # activate the projectile
+    addi s4, s1, 8         # start at the horizontal center of the player
+    addi s5, s2, -4        # start just above the dome
+
+    j draw_frame
+draw_frame:
+    #Check to see if there needs to be a wait to respawm
+    beqz s6, enemy_respawn_wait
+
+    #Enemies move on 7 out of every 10 frames (30% slower than 1 pixel every frame).
+    #a7 adds 7 each frame, and the enemies only step when it reaches 10.
+    addi a7, a7, 7
+    li t0, 10
+    blt a7, t0, enemy_updated      # not this frame, skip the move
+    addi a7, a7, -10
+
+    #Move the enemy formation one pixel in its current direction.
+    add s7, s7, s8
+
+    #Reverse direction when it gets to the end
+    blez s7, enemy_turn_right
+
+    #The formation is 79 pixels wide (5 enemies, 7 wide, spaced 18 apart), so x = 49 is its rightmost position on a 128-pixel-wide screen.
+    li t0, 49
+    bge s7, t0, enemy_turn_left
+
+    j enemy_updated
+
+enemy_turn_right:
+    li s7, 0           #stop the enemy at the left edge 
+    li s8, 1           #switch directions and move right on future frames
+    j enemy_updated
+
+enemy_turn_left:
+    li s7, 49          #stop the enemy at the right edge
+    li s8, -1          #switch directions and move left on future frames
+    j enemy_updated
+
+enemy_respawn_wait:
+    addi s9, s9, -1
+    bgtz s9, enemy_updated
+
+    li s6, 31          #respawns all five enemies
+    li s7, 24          #respawns enemy at starting x position
+    li s8, 1           #start moving right
+
+enemy_updated:
+    #---- Enemy bombs: every DROP_INTERVAL frames each living enemy has a 1 in 3.5 (2 in 7) chance to drop one ----
+    addi a5, a5, 1
+    li t0, DROP_INTERVAL
+    blt a5, t0, bombs_no_drop
+    li a5, 0                   # restart the 2 second timer
+    beqz s6, bombs_no_drop     # nobody alive, nobody drops
+    li s10, 0                  # enemy index
+
+bomb_drop_loop:
+    li t0, 5
+    bge s10, t0, bombs_no_drop
+
+    #skip this enemy if its alive bit is 0
+    srl t0, s6, s10
+    andi t0, t0, 1
+    beqz t0, bomb_drop_next
+
+    #roll the dice: tp = tp * 1664525 + 1013904223, then (tp >> 16) % 7 must be 0 or 1 (2 in 7 = 1 in 3.5)
+    li t1, 1664525
+    mul tp, tp, t1
+    li t1, 1013904223
+    add tp, tp, t1
+    srli t0, tp, 16
+    li t1, 7
+    remu t0, t0, t1
+    li t1, 2
+    bge t0, t1, bomb_drop_next
+
+    #t2 = address of this enemy's bomb slot (8 bytes each: x, then y; y = 0 means no bomb)
+    la t2, bombs
+    slli t3, s10, 3
+    add t2, t2, t3
+    lw t0, 4(t2)
+    bnez t0, bomb_drop_next    # this enemy's bomb is still falling
+
+    #bomb x = enemy x + 3 (middle of the 7 wide enemy), y = 18 (just under its box)
+    li t1, 18
+    mul t1, t1, s10
+    add t1, t1, s7
+    addi t1, t1, 3
+    sw t1, 0(t2)
+    li t0, 18
+    sw t0, 4(t2)
+
+bomb_drop_next:
+    addi s10, s10, 1
+    j bomb_drop_loop
+
+bombs_no_drop:
+    #---- Move every falling bomb down 1 pixel every BOMB_DELAY frames ----
+    addi a6, a6, 1
+    li t0, BOMB_DELAY
+    blt a6, t0, bombs_moved
+    li a6, 0
+    li s10, 0
+
+bomb_move_loop:
+    li t0, 5
+    bge s10, t0, bombs_moved
+
+    la t2, bombs
+    slli t3, s10, 3
+    add t2, t2, t3
+    lw t0, 4(t2)
+    beqz t0, bomb_move_next    # no bomb for this enemy
+
+    addi t0, t0, 1
+    li t1, 117                 # bomb is 3 tall, so y = 117 means it has reached the bottom (120)
+    blt t0, t1, bomb_store
+    li t0, 0                   # reached the bottom: it disappears
+
+bomb_store:
+    sw t0, 4(t2)
+
+bomb_move_next:
+    addi s10, s10, 1
+    j bomb_move_loop
+
+bombs_moved:
+
+    #Move the projectile if it is active
+    beqz s3, projectile_updated
+
+    addi s5, s5, -1
+    bgez s5, projectile_updated
+
+    li s3, 0
+
+projectile_updated:
+    #check to see if projectile and any enemy are active, otherwise it skips
+    beqz s3, hit_checked
+    beqz s6, hit_checked
+
+    #Projectile occupies y = s5 through s5 + 2 because it is two units long
+    #Its bottom must reach the top of the enemy (10) to count
+    addi t0, s5, 2
+    li t1, 10
+    blt t0, t1, hit_checked
+
+    #Its top must be no lower than the enemy's bottom (17, the bottom edge of its box).
+    li t1, 18
+    bge s5, t1, hit_checked
+
+    #Check each of the 5 enemies (s10 = 0, 1, 2, 3, 4)
+    li s10, 0
+
+hit_loop:
+    li t0, 5
+    bge s10, t0, hit_checked
+
+    #skip this enemy if its alive bit is 0
+    srl t0, s6, s10
+    andi t0, t0, 1
+    beqz t0, hit_next
+
+    #this enemy's x = formation x + 18 * index
+    li t1, 18
+    mul t1, t1, s10
+    add t1, t1, s7
+
+    #A hit is possible if the projectile's x is within
+    #this enemy's horizontal span: t1 through t1 + 6.
+    blt s4, t1, hit_next
+    addi t2, t1, 7
+    bge s4, t2, hit_next
+
+    #Hit: clear this enemy's alive bit and remove the projectile
+    li t0, 1
+    sll t0, t0, s10
+    xor s6, s6, t0
+    li s3, 0
+    addi gp, gp, 1      #score: +1 for each enemy shot
+
+    #if that was the last enemy, add a 5 point bonus and wait 300 frames before respawning
+    bnez s6, hit_checked
+    addi gp, gp, 5      #score: +5 bonus for clearing all five enemies
+    li s9, 300
+    j hit_checked
+
+hit_next:
+    addi s10, s10, 1
+    j hit_loop
+
+hit_checked:
+    #Clear previous frame to black
+    li t0, CLEAR
+    li t1, 0
+    sw t1, 0(t0)
+
+    #Draw rectangle at current player position
+    mv a0, s1
+    mv a1, s2
+    li a2, 17
+    li a3, 5
+    li a4, 3
+    call fill_rect
+
+    #Draw the dome on top of that rectangle
+    addi a0, s1, 8     # dome center x
+    mv a1, s2           # dome baseline y
+    li a2, 3           # radius
+    li a3, 3           # blue
+    call fill_top_semicircle
+    
+    beqz s6, skip_enemy
+
+    li s10, 0          # enemy index
+
+enemy_draw_loop:
+    li t0, 5
+    bge s10, t0, skip_enemy
+
+    #skip drawing this enemy if its alive bit is 0
+    srl t0, s6, s10
+    andi t0, t0, 1
+    beqz t0, enemy_draw_next
+
+    #s11 = this enemy's x = formation x + 18 * index
+    li t1, 18
+    mul t1, t1, s10
+    add s11, t1, s7
+
+    # ---- Enemy sprite with its own box: 7 wide x 8 tall, drawn relative to s11, y = 10 to 17 ----
+    # Pixel map (2 = box, 1 = enemy, 3 = green inside):
+    #   2222222   y = 10
+    #   2113112   y = 11
+    #   2331332   y = 12
+    #   2133312   y = 13
+    #   2333332   y = 14
+    #   2311132   y = 15
+    #   2133312   y = 16
+    #   2222222   y = 17
+
+    # box top edge
+    mv a0, s11
+    li a1, 10
+    li a2, 7
+    li a3, 1
+    li a4, BOX_COLOR
+    call fill_rect
+
+    # box bottom edge
+    mv a0, s11
+    li a1, 17
+    li a2, 7
+    li a3, 1
+    li a4, BOX_COLOR
+    call fill_rect
+
+    # box left edge
+    mv a0, s11
+    li a1, 11
+    li a2, 1
+    li a3, 6
+    li a4, BOX_COLOR
+    call fill_rect
+
+    # box right edge
+    addi a0, s11, 6
+    li a1, 11
+    li a2, 1
+    li a3, 6
+    li a4, BOX_COLOR
+    call fill_rect
+
+    # green fill inside the box (the enemy pixels are drawn on top of it)
+    addi a0, s11, 1
+    li a1, 11
+    li a2, 5
+    li a3, 6
+    li a4, FILL_COLOR
+    call fill_rect
+
+    # row 1: left piece
+    addi a0, s11, 1
+    li a1, 11
+    li a2, 2
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 1: right piece
+    addi a0, s11, 4
+    li a1, 11
+    li a2, 2
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 2: middle pixel
+    addi a0, s11, 3
+    li a1, 12
+    li a2, 1
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 3: left pixel
+    addi a0, s11, 1
+    li a1, 13
+    li a2, 1
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 3: right pixel
+    addi a0, s11, 5
+    li a1, 13
+    li a2, 1
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 5: middle bar
+    addi a0, s11, 2
+    li a1, 15
+    li a2, 3
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 6: left pixel
+    addi a0, s11, 1
+    li a1, 16
+    li a2, 1
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+    # row 6: right pixel
+    addi a0, s11, 5
+    li a1, 16
+    li a2, 1
+    li a3, 1
+    li a4, ENEMY_COLOR
+    call fill_rect
+
+enemy_draw_next:
+    addi s10, s10, 1
+    j enemy_draw_loop
+
+skip_enemy: #extra point to jump too, program continues here regardless
+
+    # ---- Score, top right: 4 digits, each 3 wide x 5 tall (font bitmaps below) ----
+    # digits are at x = 112, 116, 120, 124 and y = 2 to 6 (enemies start at y = 10)
+    li s10, 0              # digit index, 0 = leftmost (thousands)
+    li s11, 1000           # divisor for the current digit
+
+score_digit_loop:
+    li t0, 4
+    bge s10, t0, score_done
+
+    # t1 = (score / divisor) % 10  = this digit
+    divu t1, gp, s11
+    li t0, 10
+    remu t1, t1, t0
+
+    # t3 = 15-bit bitmap of this digit (3 columns x 5 rows, top-left pixel is the highest bit)
+    li t0, 0
+    bne t1, t0, score_not_0
+    li t3, 0x7B6F      # digit 0
+    j score_have_mask
+score_not_0:
+    li t0, 1
+    bne t1, t0, score_not_1
+    li t3, 0x2C97      # digit 1
+    j score_have_mask
+score_not_1:
+    li t0, 2
+    bne t1, t0, score_not_2
+    li t3, 0x73E7      # digit 2
+    j score_have_mask
+score_not_2:
+    li t0, 3
+    bne t1, t0, score_not_3
+    li t3, 0x73CF      # digit 3
+    j score_have_mask
+score_not_3:
+    li t0, 4
+    bne t1, t0, score_not_4
+    li t3, 0x5BC9      # digit 4
+    j score_have_mask
+score_not_4:
+    li t0, 5
+    bne t1, t0, score_not_5
+    li t3, 0x79CF      # digit 5
+    j score_have_mask
+score_not_5:
+    li t0, 6
+    bne t1, t0, score_not_6
+    li t3, 0x79EF      # digit 6
+    j score_have_mask
+score_not_6:
+    li t0, 7
+    bne t1, t0, score_not_7
+    li t3, 0x7249      # digit 7
+    j score_have_mask
+score_not_7:
+    li t0, 8
+    bne t1, t0, score_not_8
+    li t3, 0x7BEF      # digit 8
+    j score_have_mask
+score_not_8:
+    li t0, 9
+    bne t1, t0, score_not_9
+    li t3, 0x7BCF      # digit 9
+    j score_have_mask
+score_not_9:
+    li t3, 0
+score_have_mask:
+
+    # t4 = x of this digit = 112 + 4 * index
+    slli t4, s10, 2
+    addi t4, t4, 112
+
+    li t5, 0               # row = 0
+
+score_row_loop:
+    li t0, 5
+    bge t5, t0, score_next_digit
+    li t6, 0               # col = 0
+
+score_col_loop:
+    li t0, 3
+    bge t6, t0, score_next_row
+
+    # bit index = 14 - (row * 3 + col)
+    li t0, 3
+    mul t0, t5, t0
+    add t0, t0, t6
+    li t1, 14
+    sub t1, t1, t0
+    srl t2, t3, t1
+    andi t2, t2, 1
+    beqz t2, score_skip_pixel
+
+    # Address = FB + (2 + row) * W + x + col
+    addi t0, t5, 2
+    li t1, W
+    mul t0, t0, t1
+    add t0, t0, t4
+    add t0, t0, t6
+    li t1, FB
+    add t0, t0, t1
+    li t1, SCORE_COLOR
+    sb t1, 0(t0)
+
+score_skip_pixel:
+    addi t6, t6, 1
+    j score_col_loop
+
+score_next_row:
+    addi t5, t5, 1
+    j score_row_loop
+
+score_next_digit:
+    li t0, 10
+    divu s11, s11, t0      # divisor: 1000 -> 100 -> 10 -> 1
+    addi s10, s10, 1
+    j score_digit_loop
+
+score_done:
+
+    #---- Draw the enemy bombs (1 wide x 3 tall) ----
+    li s10, 0
+
+bomb_draw_loop:
+    li t0, 5
+    bge s10, t0, bombs_drawn
+
+    la t2, bombs
+    slli t3, s10, 3
+    add t2, t2, t3
+    lw a1, 4(t2)
+    beqz a1, bomb_draw_next    # no bomb for this enemy
+    lw a0, 0(t2)
+    li a2, 1
+    li a3, 3
+    li a4, BOMB_COLOR
+    call fill_rect
+
+bomb_draw_next:
+    addi s10, s10, 1
+    j bomb_draw_loop
+
+bombs_drawn:
+
+
+    beqz s3, skip_projectile 
+    mv a0, s4        # x
+    mv a1, s5        # y
+    li a2, 1         # width
+    li a3, 3         # height
+    li a4, 3         # color
+    call fill_rect
+
+skip_projectile:
+    #Show the completed frame
+    li t0, PRESENT
+    sw t0, 0(t0)
+
+    j game_loop
+
+
+
+#fill_rect(a0=x, a1=y, a2=width, a3=height, a4=color)
+fill_rect:
+    mv t0, a1             # current y
+    add t4, a1, a3        # ending y
+
+row_loop:
+    bge t0, t4, rect_done
+
+    mv t1, a0             # current x
+    add t5, a0, a2        # ending x
+
+column_loop:
+    bge t1, t5, next_row
+
+    # Address = FB + y*128 + x
+    li t2, W
+    mul t2, t0, t2
+    add t2, t2, t1
+    li t3, FB
+    add t2, t2, t3
+
+    sb a4, 0(t2)          # draw one pixel
+
+    addi t1, t1, 1
+    j column_loop
+
+next_row:
+    addi t0, t0, 1
+    j row_loop
+
+rect_done:
+    ret
+
+fill_top_semicircle:
+    # Start at the top of the circle: y = center_y - radius
+    sub t0, a1, a2
+
+    # End one row after center_y, so center_y itself is included
+    addi a4, a1, 1
+
+    # r^2
+    mul t6, a2, a2
+
+semi_row_loop:
+    bge t0, a4, semi_done     # stop once y > center_y
+
+    # dy^2 = (y - center_y)^2
+    sub t2, t0, a1
+    mul t2, t2, t2
+
+    # Start each row at x = center_x - radius
+    sub t1, a0, a2
+
+    # End x is exclusive: center_x + radius
+    add t5, a0, a2
+
+semi_column_loop:
+    bge t1, t5, semi_next_row
+
+    # dx^2 = (x - center_x)^2
+    sub t3, t1, a0
+    mul t3, t3, t3
+
+    # Check whether dx^2 + dy^2 <= r^2
+    add t4, t3, t2
+    blt t6, t4, semi_skip_pixel   # outside circle: do not draw
+
+    # Address = FB + y*128 + x
+    li t3, W
+    mul t3, t0, t3
+    add t3, t3, t1
+    li t4, FB
+    add t3, t3, t4
+
+    sb a3, 0(t3)                  # draw this pixel
+
+semi_skip_pixel:
+    addi t1, t1, 1
+    j semi_column_loop
+
+semi_next_row:
+    addi t0, t0, 1
+    j semi_row_loop
+
+semi_done:
+    ret
+
+.data
+# one slot per enemy: x, then y (y = 0 means no bomb is falling)
+bombs:
+    .word 0, 0
+    .word 0, 0
+    .word 0, 0
+    .word 0, 0
+    .word 0, 0
